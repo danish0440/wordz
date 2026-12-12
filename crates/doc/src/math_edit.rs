@@ -769,6 +769,30 @@ pub fn autocorrect(root: &mut Arg, pos: &MathPos) -> Option<MathPos> {
     Some(MathPos { path: pos.path, off: pos.off - name.chars().count() })
 }
 
+/// The character just before the caret is an n-ary operator (∫, ∑…) in plain math text, as
+/// AutoCorrect leaves `\int` or `\sum`.
+pub fn nary_before(root: &Arg, pos: &MathPos) -> bool {
+    let pos = clamp(root, pos);
+    let Some(a) = arg_at(root, &pos.path) else { return false };
+    let (i, k) = match locate(a, pos.off) {
+        Loc::Inside(i, k) => (i, k),
+        Loc::Before(i) => match i.checked_sub(1).and_then(|i| a.get(i).map(|n| (i, node_units(n)))) {
+            Some(at) => at,
+            None => return false,
+        },
+    };
+    let Some(MNode::Run(r)) = a.get(i) else { return false };
+    !r.nor && !r.lit && k.checked_sub(1).and_then(|k| r.text.chars().nth(k)).is_some_and(crate::math::is_nary_char)
+}
+
+/// The node just before the caret is a built n-ary operator.
+pub fn nary_node_before(root: &Arg, pos: &MathPos) -> bool {
+    let pos = clamp(root, pos);
+    let Some(a) = arg_at(root, &pos.path) else { return false };
+    let Loc::Before(i) = locate(a, pos.off) else { return false };
+    i.checked_sub(1).and_then(|i| a.get(i)).is_some_and(|n| matches!(n, MNode::Nary { .. }))
+}
+
 /// Characters that make typed linear text build up into structures.
 fn builds(s: &str) -> bool {
     s.chars().any(|c| {
@@ -870,6 +894,28 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     let out = MathPos { path: pos.path, off: before + new_units };
     tidy(root);
     Some(clamp(root, &out))
+}
+
+/// Typing that just built an n-ary operator without its operand (`∫_0^1` then Space) goes on in
+/// the empty operand, as after inserting one from the gallery, so what is typed next is
+/// integrated or summed (#4917). An operator whose operand ends with another (`∫∫`) leads to the
+/// innermost one. Other carets, and moves or Enter that build up, stay put.
+pub fn into_empty_operand(root: &Arg, pos: &MathPos) -> MathPos {
+    let mut path = pos.path.clone();
+    let mut off = pos.off;
+    while path.len() < MAX_DEPTH
+        && let Some(a) = arg_at(root, &path)
+        && let Loc::Before(i) = locate(a, off)
+        && let Some(k) = i.checked_sub(1)
+        && let Some(MNode::Nary { e, .. }) = a.get(k)
+    {
+        path.push((k, 2));
+        if e.is_empty() {
+            return MathPos { path, off: 0 };
+        }
+        off = units(e);
+    }
+    pos.clone()
 }
 
 /// A top-level `#` numbers the equation: wrap it as a one-row equation array.
@@ -1061,63 +1107,8 @@ pub fn apply_structure(root: &mut Arg, pos: &MathPos, level: usize, action: &str
             *kind = ScriptKind::SubSup;
             here(if action == "script.addSup" { 2 } else { 1 })
         }
-        (MNode::Matrix { rows, .. }, a) if a.starts_with("matrix.") => {
-            let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-            // Row and column of the caret's cell.
-            let mut k = 0;
-            let mut rc = (0, 0);
-            for (r, row) in rows.iter().enumerate() {
-                if c < k + row.len() {
-                    rc = (r, c - k);
-                    break;
-                }
-                k += row.len();
-            }
-            let (r, col) = rc;
-            let (mut tr, mut tc) = (r, col);
-            match a {
-                "matrix.rowAbove" | "matrix.rowBelow" if rows.len() < 1000 => {
-                    let at = if a == "matrix.rowAbove" { r } else { r + 1 };
-                    rows.insert(at.min(rows.len()), vec![Vec::new(); ncols]);
-                    tr = at;
-                }
-                "matrix.colBefore" | "matrix.colAfter" if ncols < 64 => {
-                    let at = if a == "matrix.colBefore" { col } else { col + 1 };
-                    for row in rows.iter_mut() {
-                        row.insert(at.min(row.len()), Vec::new());
-                    }
-                    tc = at;
-                }
-                "matrix.deleteRow" if rows.len() > 1 => {
-                    rows.remove(r.min(rows.len() - 1));
-                    tr = r.min(rows.len() - 1);
-                }
-                "matrix.deleteCol" if ncols > 1 => {
-                    for row in rows.iter_mut() {
-                        if col < row.len() {
-                            row.remove(col);
-                        }
-                    }
-                    tc = col.min(ncols - 2);
-                }
-                _ => {}
-            }
-            let flat: usize = rows.iter().take(tr).map(|x| x.len()).sum::<usize>() + tc;
-            here(flat)
-        }
-        (MNode::EqArr { rows }, a) if a.starts_with("eqarr.") => match a {
-            "eqarr.rowAbove" | "eqarr.rowBelow" if rows.len() < 1000 => {
-                let at = if a == "eqarr.rowAbove" { c } else { c + 1 }.min(rows.len());
-                rows.insert(at, Vec::new());
-                here(at)
-            }
-            "eqarr.deleteRow" if rows.len() > 1 => {
-                let k = c.min(rows.len() - 1);
-                rows.remove(k);
-                here(k.min(rows.len() - 1))
-            }
-            _ => inner,
-        },
+        (MNode::Matrix { rows, .. }, a) if a.starts_with("matrix.") => apply_matrix_action(rows, c, a, &here),
+        (MNode::EqArr { rows }, a) if a.starts_with("eqarr.") => apply_equation_array_action(rows, c, a, &here, inner),
         (MNode::GroupChr { top, chr, .. }, "group.flip") => {
             *top = !*top;
             *chr = match *chr {
@@ -1141,6 +1132,66 @@ pub fn apply_structure(root: &mut Arg, pos: &MathPos, level: usize, action: &str
     Some(clamp(root, &out))
 }
 
+fn apply_matrix_action(rows: &mut Vec<Vec<Arg>>, caret: usize, action: &str, here: &impl Fn(usize) -> MathPos) -> MathPos {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let (mut row_index, mut column) = (0, 0);
+    let mut offset = 0;
+    for (index, row) in rows.iter().enumerate() {
+        if caret < offset + row.len() {
+            row_index = index;
+            column = caret - offset;
+            break;
+        }
+        offset += row.len();
+    }
+    let (mut target_row, mut target_column) = (row_index, column);
+    match action {
+        "matrix.rowAbove" | "matrix.rowBelow" if rows.len() < 1000 => {
+            let at = if action == "matrix.rowAbove" { row_index } else { row_index + 1 };
+            rows.insert(at.min(rows.len()), vec![Vec::new(); columns]);
+            target_row = at;
+        }
+        "matrix.colBefore" | "matrix.colAfter" if columns < 64 => {
+            let at = if action == "matrix.colBefore" { column } else { column + 1 };
+            for row in rows.iter_mut() {
+                row.insert(at.min(row.len()), Vec::new());
+            }
+            target_column = at;
+        }
+        "matrix.deleteRow" if rows.len() > 1 => {
+            rows.remove(row_index.min(rows.len() - 1));
+            target_row = row_index.min(rows.len() - 1);
+        }
+        "matrix.deleteCol" if columns > 1 => {
+            for row in rows.iter_mut() {
+                if column < row.len() {
+                    row.remove(column);
+                }
+            }
+            target_column = column.min(columns - 2);
+        }
+        _ => {}
+    }
+    let flat = rows.iter().take(target_row).map(Vec::len).sum::<usize>() + target_column;
+    here(flat)
+}
+
+fn apply_equation_array_action(rows: &mut Vec<Arg>, caret: usize, action: &str, here: &impl Fn(usize) -> MathPos, inner: MathPos) -> MathPos {
+    match action {
+        "eqarr.rowAbove" | "eqarr.rowBelow" if rows.len() < 1000 => {
+            let at = (if action == "eqarr.rowAbove" { caret } else { caret + 1 }).min(rows.len());
+            rows.insert(at, Vec::new());
+            here(at)
+        }
+        "eqarr.deleteRow" if rows.len() > 1 => {
+            let index = caret.min(rows.len() - 1);
+            rows.remove(index);
+            here(index.min(rows.len() - 1))
+        }
+        _ => inner,
+    }
+}
+
 /// Set the limit placement of n-ary operators (`None`: Word's default by operator).
 pub fn set_limits(nodes: &mut Arg, loc: Option<LimLoc>) {
     for n in nodes.iter_mut() {
@@ -1148,6 +1199,76 @@ pub fn set_limits(nodes: &mut Arg, loc: Option<LimLoc>) {
             *lim_loc = loc;
         }
     }
+}
+
+/// A selection inside an equation: units `start..end` of the argument at `path`.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MathSpan {
+    pub path: Vec<(usize, usize)>,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl MathSpan {
+    pub fn is_empty(&self) -> bool {
+        self.start >= self.end
+    }
+}
+
+/// What a selection from `anchor` to `focus` covers. As in Word, it lies in the innermost
+/// argument holding both ends, and an end inside a structure there takes the whole structure:
+/// from inside a numerator to the denominator selects the fraction.
+pub fn span(root: &Arg, anchor: &MathPos, focus: &MathPos) -> MathSpan {
+    let (a, f) = (clamp(root, anchor), clamp(root, focus));
+    let k = a.path.iter().zip(&f.path).take_while(|(x, y)| x == y).count();
+    let path = a.path.get(..k).map(<[_]>::to_vec).unwrap_or_default();
+    let Some(arg) = arg_at(root, &path) else { return MathSpan { path, start: 0, end: 0 } };
+    let ends = |p: &MathPos| match p.path.get(k) {
+        None => (p.off, p.off),
+        Some((n, _)) => {
+            let s = node_start(arg, *n);
+            (s, s + 1)
+        }
+    };
+    let ((a0, a1), (f0, f1)) = (ends(&a), ends(&f));
+    MathSpan { path, start: a0.min(f0), end: a1.max(f1) }
+}
+
+/// Delete what `span` covers; the caret goes where it began.
+pub fn delete_span(root: &mut Arg, span: &MathSpan) -> MathPos {
+    let pos = MathPos { path: span.path.clone(), off: span.start };
+    if let Some(a) = arg_at_mut(root, &span.path) {
+        let total = units(a);
+        let (start, end) = (span.start.min(total), span.end.min(total));
+        if start < end {
+            // Splitting at the start first leaves the end's unit offset where it was.
+            let i = split_at(a, start);
+            let j = split_at(a, end).min(a.len());
+            if i < j {
+                a.drain(i..j);
+            }
+        }
+        // Tidy only the addressed argument so compatible adjacent runs earlier in an ancestor
+        // don't merge and shift `pos.path` indices.
+        a.retain(|n| !matches!(n, MNode::Run(r) if r.text.is_empty()));
+        let taken = std::mem::take(a);
+        *a = merge_shallow(taken);
+    }
+    clamp(root, &pos)
+}
+
+/// A copy of what `span` covers.
+pub fn span_nodes(root: &Arg, span: &MathSpan) -> Arg {
+    let Some(a) = arg_at(root, &span.path) else { return Vec::new() };
+    let mut a = a.clone();
+    let total = units(&a);
+    let (start, end) = (span.start.min(total), span.end.min(total));
+    if start >= end {
+        return Vec::new();
+    }
+    let i = split_at(&mut a, start);
+    let j = split_at(&mut a, end).min(a.len());
+    a.get(i..j).map(<[_]>::to_vec).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1177,6 +1298,61 @@ mod tests {
         // Up from the denominator reaches the numerator.
         let den = MathPos::new(vec![(1, 1)], 1);
         assert_eq!(move_vertical(&eq, &den, true).unwrap().path, vec![(1, 0)]);
+    }
+
+    /// A selection lies in the argument holding both ends; an end inside a structure takes the
+    /// whole structure, as in Word.
+    #[test]
+    fn a_selection_takes_whole_structures_in_the_shared_argument() {
+        // x=(a+b)/c+1: x = (fraction) + 1, units 0..5 at the top level; numerator a+b.
+        let eq = parse_linear("x=(a+b)/c+1");
+        let at = |path: Vec<(usize, usize)>, off| MathPos::new(path, off);
+        // Inside one run: the characters between the ends, either way round.
+        let s = span(&eq, &at(vec![], 0), &at(vec![], 2));
+        assert_eq!((s.path.clone(), s.start, s.end), (vec![], 0, 2));
+        assert_eq!(lin(&span_nodes(&eq, &s)), "x=");
+        assert_eq!(span(&eq, &at(vec![], 2), &at(vec![], 0)), s);
+        // Inside the numerator: part of it.
+        let s = span(&eq, &at(vec![(1, 0)], 0), &at(vec![(1, 0)], 2));
+        assert_eq!(lin(&span_nodes(&eq, &s)), "a+");
+        // From the numerator to the denominator: the whole fraction.
+        let s = span(&eq, &at(vec![(1, 0)], 1), &at(vec![(1, 1)], 1));
+        assert_eq!((s.path.clone(), s.start, s.end), (vec![], 2, 3));
+        assert_eq!(lin(&span_nodes(&eq, &s)), "(a+b)/c");
+        // From outside to inside a structure: from the outside end through the whole structure.
+        let s = span(&eq, &at(vec![], 1), &at(vec![(1, 0)], 2));
+        assert_eq!((s.path.clone(), s.start, s.end), (vec![], 1, 3));
+        assert_eq!(lin(&span_nodes(&eq, &s)), "=(a+b)/c");
+        // Hostile paths and bounds never panic.
+        assert!(span(&eq, &at(vec![(99, 99)], 5), &at(vec![], 999)).is_empty() || !span(&eq, &at(vec![(99, 99)], 5), &at(vec![], 999)).is_empty());
+        assert!(span_nodes(&eq, &MathSpan { path: vec![(99, 99)], start: 0, end: 5 }).is_empty());
+    }
+
+    #[test]
+    fn deleting_a_selection_removes_it_and_keeps_the_rest() {
+        let mut eq = parse_linear("x=(a+b)/c+1");
+        let p = delete_span(&mut eq, &MathSpan { path: vec![], start: 1, end: 4 });
+        assert_eq!(lin(&eq), "x1");
+        assert_eq!(p, MathPos::new(vec![], 1));
+        let mut eq = parse_linear("x=(a+b)/c+1");
+        let p = delete_span(&mut eq, &MathSpan { path: vec![(1, 0)], start: 0, end: 2 });
+        assert_eq!(lin(&eq), "x=b/c+1");
+        assert_eq!(p, MathPos::new(vec![(1, 0)], 0));
+        // Compatible adjacent runs before a nested structure must not shift the returned path.
+        let mut eq = vec![
+            MNode::Run(MRun { text: "x".into(), ..Default::default() }),
+            MNode::Run(MRun { text: "=".into(), ..Default::default() }),
+            MNode::Frac {
+                num: vec![MNode::Run(MRun { text: "abc".into(), ..Default::default() })],
+                den: vec![MNode::Run(MRun { text: "d".into(), ..Default::default() })],
+                kind: crate::math::FracKind::Bar,
+            },
+        ];
+        let p = delete_span(&mut eq, &MathSpan { path: vec![(2, 0)], start: 1, end: 2 });
+        assert_eq!(lin(&eq), "x=ac/d");
+        assert_eq!(p, MathPos::new(vec![(2, 0)], 1));
+        // Hostile span never panics.
+        let _ = delete_span(&mut eq, &MathSpan { path: vec![(99, 99)], start: 2, end: 99 });
     }
 
     #[test]
