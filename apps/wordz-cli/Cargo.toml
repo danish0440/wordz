@@ -6,6 +6,9 @@ license.workspace = true
 publish = false
 description = "WordZ command line: convert, inspect, render, run commands, MCP server"
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "wordz-cli"
 path = "src/main.rs"
@@ -19,5 +22,20 @@ wordz-engine = { workspace = true }
 wordz-render = { workspace = true }
 wordz-mcp = { workspace = true }
 wordz-zotero = { workspace = true }
+wordz-validate = { workspace = true }
 serde_json = { workspace = true }
 sys-locale = "0.3"
+# The system region's decimal mark (craft-i18n); already in the graph through wordz-mcp.
+craft = { workspace = true }
+thiserror = { workspace = true }
+clap = { workspace = true }
+
+[dev-dependencies]
+craft-image-codecs = { workspace = true }
+wordz-fonts = { workspace = true }
+wordz-geom = { workspace = true, features = ["image"] }
+image = { workspace = true }
+craft-zip = { workspace = true }
+# The completions and man pages (examples/man-and-completions.rs), generated from the clap definition.
+clap_complete = { workspace = true }
+clap_mangen = { workspace = true }
