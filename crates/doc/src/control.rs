@@ -14,6 +14,8 @@
 //! outside what's deleted (so deleting across a control's edge empties it rather than breaking
 //! it); writers call [`Document::balance_controls`] so a saved file always has whole controls.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
 use serde::{Deserialize, Serialize};
 
 use crate::para::OBJ;
@@ -216,6 +218,15 @@ impl ControlKind {
     }
 }
 
+/// The ODT form and group of a radio choice. Its current state is the checkbox's `checked`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RadioState {
+    pub form: u32,
+    pub group: String,
+    pub default_selected: bool,
+}
+
 /// A content control's properties (`w:sdtPr`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -235,6 +246,8 @@ pub struct ContentControl {
     /// The control goes away once its content is edited (`w:temporary`).
     pub temporary: bool,
     pub kind: ControlKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radio: Option<RadioState>,
     /// The text shown while the control is empty.
     pub placeholder_text: String,
     /// Around whole paragraphs rather than inside one.
@@ -252,9 +265,26 @@ pub struct ContentControl {
     /// `w:sdtEndPr`, kept verbatim (XML).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub end_pr_xml: String,
+    /// The size of the form control it came from (an ODF `draw:control`'s `svg:width` and
+    /// `svg:height`), points: kept for saving back as one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub form_size: Option<[f32; 2]>,
+    /// How far that form control stands raised from the baseline (points, negative lowered:
+    /// an ODF control hanging from the baseline is lowered by its height), kept for saving back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub form_raise: Option<f32>,
+    /// A form control WordZ has no kind for (an ODF button, image button, label…): its form
+    /// XML, kept verbatim and saved back as it was. It shows its label, locked.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub form_xml: String,
 }
 
 impl ContentControl {
+    /// Radio semantics only apply to a checkbox state with an ODT radio group.
+    pub fn radio_state(&self) -> Option<&RadioState> {
+        if matches!(self.kind, ControlKind::CheckBox { .. }) { self.radio.as_ref() } else { None }
+    }
+
     pub fn new(kind: ControlKind) -> ContentControl {
         let placeholder_text = kind.default_placeholder().to_string();
         ContentControl { kind, placeholder_text, ..Default::default() }
@@ -312,10 +342,10 @@ pub fn control_events(bl: &Blocks) -> Vec<ControlEvent<'_>> {
                 if !p.objects.iter().any(|o| matches!(o, InlineObject::ControlStart { .. } | InlineObject::ControlEnd)) {
                     continue;
                 }
-                for off in p.object_offsets() {
-                    match p.object_at(off) {
-                        Some(InlineObject::ControlStart { control }) => out.push(ControlEvent::Open { block: i, off: Some(off), control }),
-                        Some(InlineObject::ControlEnd) => out.push(ControlEvent::Close { block: i, off: Some(off) }),
+                for (off, o) in p.objects_with_offsets() {
+                    match o {
+                        InlineObject::ControlStart { control } => out.push(ControlEvent::Open { block: i, off: Some(off), control }),
+                        InlineObject::ControlEnd => out.push(ControlEvent::Close { block: i, off: Some(off) }),
                         _ => {}
                     }
                 }
@@ -420,24 +450,37 @@ fn scan(story: StoryRef, bl: &Blocks, prefix: &mut Vec<u32>, depth: usize, out: 
 }
 
 /// Positions of the markers without a partner in a block list and the cells inside it.
-fn orphans(bl: &Blocks, prefix: &mut Vec<u32>, depth: usize, out: &mut Vec<(Path, usize)>, tables: &mut Vec<(Path, usize, bool)>) {
+pub(crate) fn orphans(bl: &Blocks, prefix: &mut Vec<u32>, depth: usize, out: &mut Vec<(Path, usize)>, tables: &mut Vec<(Path, usize, bool)>) {
     if depth > MAX_DEPTH {
         return;
     }
     let events = control_events(bl);
     let (_, lone) = pair_events(&events);
-    for k in lone {
-        let Some(e) = events.get(k) else { continue };
-        let mut path = prefix.clone();
-        path.push(u32::try_from(e.block()).unwrap_or(u32::MAX));
-        match (e, e.off()) {
-            (_, Some(off)) => out.push((Path(path), off)),
-            (ControlEvent::Open { .. }, None) => {
-                // Which of the table's opens: count those before it on the same table.
-                let nth = events.iter().take(k).filter(|x| matches!(x, ControlEvent::Open { block, off: None, .. } if *block == e.block())).count();
-                tables.push((Path(path), nth, true));
+    if !lone.is_empty() {
+        let mut table_counts: HashMap<usize, usize> = HashMap::new();
+        let mut open_nth = Vec::with_capacity(events.len());
+        for e in &events {
+            if let ControlEvent::Open { block, off: None, .. } = e {
+                let count = table_counts.entry(*block).or_insert(0);
+                open_nth.push(*count);
+                *count += 1;
+            } else {
+                open_nth.push(0);
             }
-            (ControlEvent::Close { .. }, None) => tables.push((Path(path), 0, false)),
+        }
+        for k in lone {
+            let Some(e) = events.get(k) else { continue };
+            let mut path = prefix.clone();
+            path.push(u32::try_from(e.block()).unwrap_or(u32::MAX));
+            match (e, e.off()) {
+                (_, Some(off)) => out.push((Path(path), off)),
+                (ControlEvent::Open { .. }, None) => {
+                    // Which of the table's opens: index among table opens on the same table.
+                    let nth = open_nth.get(k).copied().unwrap_or(0);
+                    tables.push((Path(path), nth, true));
+                }
+                (ControlEvent::Close { .. }, None) => tables.push((Path(path), 0, false)),
+            }
         }
     }
     for (i, b) in bl.iter().enumerate() {
@@ -480,9 +523,93 @@ fn balance_list(bl: &mut Blocks) -> usize {
     removed
 }
 
+// A wrapper can span adjacent rows or cells. Opens apply before the item,
+// closes after it, and unlocked inner wrappers still occupy a stack entry.
+fn wrapped_lock<'a>(items: impl Iterator<Item = &'a ControlWrap>, at: usize) -> bool {
+    let mut stack = Vec::new();
+    for (index, wrap) in items.enumerate() {
+        stack.extend(wrap.open.iter().map(|c| !c.lock.can_edit()));
+        if index == at {
+            return stack.into_iter().any(|locked| locked);
+        }
+        stack.truncate(stack.len().saturating_sub(wrap.close as usize));
+    }
+    false
+}
+
+impl Document {
+    /// Check insertion at a caret, including table boundaries without a text offset.
+    /// Follow only the enclosing cells. Paragraph-only ranges cannot represent a
+    /// control starting or ending at a table, or a wrapper spanning sibling rows.
+    pub fn insertion_locked(&self, p: &Pos) -> bool {
+        let Some(mut blocks) = self.story(p.story) else { return false };
+        let mut path = p.path.0.as_slice();
+        while let Some((&index, rest)) = path.split_first() {
+            let index = index as usize;
+            let events = control_events(blocks);
+            let (pairs, _) = pair_events(&events);
+            for (o, c, _) in pairs {
+                let (Some(ControlEvent::Open { block: first, off: start, control }), Some(ControlEvent::Close { block: last, off: end })) =
+                    (events.get(o), events.get(c))
+                else {
+                    continue;
+                };
+                if !control.lock.can_edit()
+                    && (*first < index || (*first == index && start.is_none_or(|off| off.saturating_add(OBJ.len_utf8()) <= p.off)))
+                    && (*last > index || (*last == index && end.is_none_or(|off| p.off <= off)))
+                {
+                    return true;
+                }
+            }
+            let [r, c, next @ ..] = rest else { break };
+            let Some(Block::Table(table)) = blocks.get(index).map(|b| &**b) else { break };
+            let Some(row) = table.rows.get(*r as usize) else { break };
+            let Some(cell) = row.cells.get(*c as usize) else { break };
+            if wrapped_lock(table.rows.iter().map(|r| &r.controls), *r as usize) || wrapped_lock(row.cells.iter().map(|c| &c.controls), *c as usize) {
+                return true;
+            }
+            blocks = &cell.blocks;
+            path = next;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_picture_caret_observes_table_row_and_cell_control_boundaries() {
+    let mut doc = Document::new();
+    let locked = ContentControl { lock: ControlLock::ContentLocked, ..Default::default() };
+    let at = |r, c| Pos::new(StoryRef::Body, Path(vec![0, r, c, 0]), 0);
+    let mut table = crate::Table::new(3, 3, 90.0);
+    table.controls = ControlWrap { open: vec![locked.clone()], close: 1 };
+    doc.body = vec![std::sync::Arc::new(Block::Table(table.clone()))];
+    assert!(doc.insertion_locked(&at(2, 2)));
+    table.controls = ControlWrap::default();
+    table.rows[0].controls.open.push(locked.clone());
+    table.rows[1].controls.close = 1;
+    table.rows[2].cells[0].controls.open.push(locked);
+    table.rows[2].cells[1].controls.close = 1;
+    doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+    assert!(doc.insertion_locked(&at(1, 2)));
+    assert!(doc.insertion_locked(&at(2, 1)));
+    assert!(!doc.insertion_locked(&at(2, 2)));
+}
+
 impl Document {
     fn control_stories(&self) -> Vec<StoryRef> {
         std::iter::once(StoryRef::Body).chain(self.parts.keys().map(|k| StoryRef::Part(*k))).collect()
+    }
+
+    /// Whether saving as a Word package would lose editable radio controls, in the body, the
+    /// parts or a building block kept in the document.
+    pub fn has_radio_controls(&self) -> bool {
+        let stories = self.control_stories().into_iter().filter_map(|story| self.story(story));
+        stories.chain(self.glossary.iter().map(|entry| &entry.blocks)).any(|blocks| {
+            let mut found = false;
+            walk_controls(blocks, &mut |control| found |= control.radio_state().is_some());
+            found
+        })
     }
 
     /// The whole content controls of a story (around paragraph content), in the order they close.
@@ -503,9 +630,12 @@ impl Document {
     /// The innermost content control holding `p`.
     pub fn control_at(&self, p: &Pos) -> Option<ControlRange> {
         let para = self.para_at(p)?;
-        // Cheap test first: no controls anywhere near.
+        // A control range ends at a marker in a paragraph. If the last top-level
+        // paragraph has no markers, no earlier control can reach it. This avoids
+        // walking the growing story for every paragraph typed at its end (#3973).
+        let last = p.path.0.len() == 1 && self.story(p.story).is_some_and(|blocks| p.path.last() + 1 == blocks.len());
         if !para.objects.iter().any(|o| matches!(o, InlineObject::ControlStart { .. } | InlineObject::ControlEnd))
-            && !self.story_has_controls(p.story)
+            && (last || !self.story_has_controls(p.story))
         {
             return None;
         }
@@ -519,6 +649,7 @@ impl Document {
         let Some(bl) = self.story(s) else { return false };
         let mut any = false;
         for b in bl {
+            crate::work::steps(1);
             crate::edit::each_para(b, 0, &mut |p| any |= p.objects.iter().any(|o| matches!(o, InlineObject::ControlStart { .. })));
             if any {
                 return true;
@@ -639,34 +770,52 @@ impl Document {
                 out.push((r.end.path.clone(), r.end.off));
             }
         }
-        // Markers paired with a table wrap: their partner is never deleted with them.
+        // Markers paired with a table wrap: their partner is never deleted with them. Each lookup
+        // is a set probe, and each container is paired once, not once per marker (#3614).
+        let in_ranges: BTreeSet<(&Path, usize)> = ranges.iter().flat_map(|r| [(&r.start.path, r.start.off), (&r.end.path, r.end.off)]).collect();
+        let mut table_paired: BTreeMap<&[u32], BTreeSet<(usize, usize)>> = BTreeMap::new();
         for path in &paths {
             let Some(p) = self.para(a.story, path) else { continue };
-            for off in p.object_offsets() {
-                if !inside(path, off) || !matches!(p.object_at(off), Some(InlineObject::ControlStart { .. } | InlineObject::ControlEnd)) {
+            for (off, o) in p.objects_with_offsets() {
+                if !inside(path, off)
+                    || !matches!(o, InlineObject::ControlStart { .. } | InlineObject::ControlEnd)
+                    || in_ranges.contains(&(path, off))
+                {
                     continue;
                 }
-                let paired = ranges.iter().any(|r| (r.start.path == *path && r.start.off == off) || (r.end.path == *path && r.end.off == off));
-                if !paired && self.paired_with_table(a.story, path, off) {
+                let paired = table_paired.entry(path.parent()).or_insert_with(|| self.table_paired_markers(a.story, path));
+                if paired.contains(&(path.last(), off)) {
                     out.push((path.clone(), off));
                 }
             }
         }
+        // Sorted and without repeats: `delete_range` groups this by paragraph and binary-searches
+        // each group (`control_markers_kept_are_sorted` pins it).
         out.sort();
         out.dedup();
         out
     }
 
-    /// Whether the marker at `path`/`off` is paired with a table wrap's open or close.
-    fn paired_with_table(&self, s: StoryRef, path: &Path, off: usize) -> bool {
-        let Some(bl) = self.container(s, path) else { return false };
+    /// (block, offset) of the paragraph markers in `path`'s container that are paired with a
+    /// table wrap's open or close.
+    fn table_paired_markers(&self, s: StoryRef, path: &Path) -> BTreeSet<(usize, usize)> {
+        let Some(bl) = self.container(s, path) else { return BTreeSet::new() };
         let events = control_events(bl);
         let (pairs, _) = pair_events(&events);
-        let me = events.iter().position(|e| e.block() == path.last() && e.off() == Some(off));
-        let Some(me) = me else { return false };
-        pairs.iter().any(|(o, c, _)| {
-            (*o == me && events.get(*c).is_some_and(|e| e.off().is_none())) || (*c == me && events.get(*o).is_some_and(|e| e.off().is_none()))
-        })
+        let mut out = BTreeSet::new();
+        for (o, c, _) in pairs {
+            let (Some(open), Some(close)) = (events.get(o), events.get(c)) else { continue };
+            match (open.off(), close.off()) {
+                (Some(off), None) => {
+                    out.insert((open.block(), off));
+                }
+                (None, Some(off)) => {
+                    out.insert((close.block(), off));
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Where typing at `p` should go: a caret at the start of a paragraph, before the start of
@@ -674,8 +823,11 @@ impl Document {
     /// end, goes inside it too (the control is around the whole paragraph).
     pub fn typing_pos(&self, p: &Pos) -> Pos {
         let Some(para) = self.para_at(p) else { return p.clone() };
-        let is_start = |off: usize| matches!(para.object_at(off), Some(InlineObject::ControlStart { control }) if control.block);
-        let is_end = |off: usize| matches!(para.object_at(off), Some(InlineObject::ControlEnd));
+        // The objects once, looked up by offset (object_at per step rescans the text).
+        let objs: Vec<(usize, &InlineObject)> = para.objects_with_offsets().collect();
+        let obj = |off: usize| objs.binary_search_by_key(&off, |(o, _)| *o).ok().and_then(|k| objs.get(k)).map(|(_, o)| *o);
+        let is_start = |off: usize| matches!(obj(off), Some(InlineObject::ControlStart { control }) if control.block);
+        let is_end = |off: usize| matches!(obj(off), Some(InlineObject::ControlEnd));
         let w = OBJ.len_utf8();
         let mut off = p.off;
         // Only block starts before the caret (or none) and block starts right after it.
@@ -688,8 +840,9 @@ impl Document {
         }
         if p.off == para.len() && off >= w && is_end(off - w) {
             // Step back over the trailing ends that close block-level controls.
-            let ranges = self.control_ranges(p.story);
-            while off >= w && is_end(off - w) && ranges.iter().any(|r| r.end.path == p.path && r.end.off == off - w && r.control.block) {
+            let block_ends: BTreeSet<usize> =
+                self.control_ranges(p.story).into_iter().filter(|r| r.end.path == p.path && r.control.block).map(|r| r.end.off).collect();
+            while off >= w && is_end(off - w) && block_ends.contains(&(off - w)) {
                 off -= w;
             }
             return Pos { off, ..p.clone() };
